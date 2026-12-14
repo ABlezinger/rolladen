@@ -301,11 +301,15 @@ def run_chatbot(vector_store, client, with_thinking=True):
         
         if st.session_state["rag_step"] == steps["retrieval_execution"]:
             # ===== Retrieve relevant context =====
+            # Reset the result of the previous question: retrieved_docs is a list of chunks
+            # (similarity search), retreived_context a ready-made text (LIST_DOCUMENTS).
+            retrieved_docs = []
+            retreived_context = None
             with st.status("🔍 Suche relevante Informationen...", expanded=True) as status:
-            
+
                     print("prompt:", st.session_state["active_prompt"])
-                
-                    # Tool: List Documents 
+
+                    # Tool: List Documents
                     if st.session_state.tool_match == "LIST_DOCUMENTS":
                         retreived_context = get_list_of_available_docs(vector_store)
                         print("Debug: Retrieved context from LIST_DOCUMENTS:", retreived_context)
@@ -350,11 +354,13 @@ def run_chatbot(vector_store, client, with_thinking=True):
 
             # context = "\n\n".join([doc.page_content for doc in retrieved_docs]) if retrieved_docs else "Keine relevanten Dokumente gefunden."
         
-            if retrieved_docs:
-                st.session_state.retrieved_docs = retrieved_docs
-            elif retreived_context:
-                st.session_state.retrieved_context = retreived_context
-            st.session_state["rag_step"] = steps["context_retrieved"]
+            st.session_state.retrieved_docs = retrieved_docs
+            st.session_state.retrieved_context = retreived_context
+            if retreived_context is not None:
+                # The document list needs no date check: answer directly
+                st.session_state["rag_step"] = steps["answering"]
+            else:
+                st.session_state["rag_step"] = steps["context_retrieved"]
         
         
         elif st.session_state["rag_step"] > steps["context_retrieved"] and "retrieved_docs" in st.session_state:
@@ -455,13 +461,12 @@ def run_chatbot(vector_store, client, with_thinking=True):
     # ===== Build an augmented system prompt from the base prompt and the newly retrieved context. =====
     if st.session_state["rag_step"] == steps["answering"]:
         
-        if "retrieved_docs" in st.session_state:
-            context = "\n\n".join([
-                _create_context_snippet(doc)
-                for doc in st.session_state["retrieved_docs"]]) if (
-                    st.session_state["retrieved_docs"]) else "Keine relevanten Dokumente gefunden."
-        elif "retrieved_context" in st.session_state:
+        if st.session_state.get("retrieved_context"):
             context = st.session_state["retrieved_context"]
+        elif st.session_state.get("retrieved_docs"):
+            context = "\n\n".join(_create_context_snippet(doc) for doc in st.session_state["retrieved_docs"])
+        else:
+            context = "Keine relevanten Dokumente gefunden."
         try:
             if show_processing_steps:
                 steps_container.update(state="running", expanded=True)
