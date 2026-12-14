@@ -10,7 +10,7 @@ from tqdm import tqdm
 import re
 import json
 import datetime
-from typing import Any
+from typing import Any, Iterable
 
 from src.document_utils import (
     DOC_LIST_FILENAME,
@@ -548,16 +548,108 @@ def delete_document_from_vector_store(persist_directory: str, embeddings, file_p
         return False, 0, error_msg
 
 
-def sync_metadata(persist_directory: str, client: OpenAI | None, model: str, doc_list_path: str | None = None):
+METADATA_SYNC_FIELDS = ("title", "downloadable", "valid_from", "valid_to", "edited_by", "date_edited", "doc_class")
+
+
+def update_chunk_metadata(vector_store, doc_list: dict[str, dict[str, Any]], sources: Iterable[str] | None = None) -> dict[str, Any]:
+    """Write the doc_list metadata fields onto the matching vector store chunks.
+
+    Only metadata is updated (Chroma's native collection.update without documents/embeddings),
+    so the existing embeddings are kept and no embedding API calls are made.
+
+    Args:
+        vector_store: LangChain Chroma instance
+        doc_list: doc_list.json content (source -> entry)
+        sources: Optional subset of sources to sync; defaults to every source in doc_list
+
+    Returns:
+        dict with updated_chunks, missing_sources and success
+    """
+    collection = vector_store._collection
+    if sources is None:
+        sources = list(doc_list)
+        stored_data = collection.get(include=["metadatas"])
+    else:
+        sources = [source for source in dict.fromkeys(sources) if source in doc_list]
+        if not sources:
+            return {"updated_chunks": 0, "missing_sources": [], "success": True}
+        stored_data = collection.get(where={"source": {"$in": sources}}, include=["metadatas"])
+
+    metadatas = stored_data.get("metadatas", []) or []
+    ids = stored_data.get("ids", []) or []
+    print(f"Vector store returned {len(metadatas)} metadata entries and {len(ids)} IDs")
+    if not metadatas or not ids:
+        print("❌ No stored documents found in vector store")
+        return {"updated_chunks": 0, "missing_sources": list(sources), "success": False}
+
+    source_to_indexes = {}
+    for n, metadata in enumerate(metadatas):
+        if isinstance(metadata, dict) and metadata.get("source"):
+            source_to_indexes.setdefault(metadata["source"], []).append(n)
+
+    updated_chunks = 0
+    missing_sources = []
+
+    for source in sources:
+        document_info = doc_list[source]
+        metadata_idxs = source_to_indexes.get(source)
+        if not metadata_idxs:
+            missing_sources.append(source)
+            continue
+
+        desired_metadata = {field: document_info[field] for field in METADATA_SYNC_FIELDS if field in document_info}
+        if not desired_metadata:
+            continue
+
+        update_ids = []
+        update_metadatas = []
+        for n in metadata_idxs:
+            updated_metadata = dict(metadatas[n] or {})
+            current_subset = {field: updated_metadata.get(field) for field in desired_metadata}
+
+            if current_subset == desired_metadata:
+                continue
+
+            updated_metadata.update(desired_metadata)
+            update_ids.append(ids[n])
+            update_metadatas.append(updated_metadata)
+
+        if not update_ids:
+            continue
+
+        print(f"PERFORM UPDATE for {len(update_ids)} chunks for source: {source}")
+        collection.update(ids=update_ids, metadatas=update_metadatas)
+        updated_chunks += len(update_ids)
+
+    print(f"✅ Updated metadata for {updated_chunks} vector store chunks")
+    if missing_sources:
+        print(f"⚠️ {len(missing_sources)} doc_list entries were not found in the vector store")
+        print("Missing sources: ", missing_sources)
+
+    return {
+        "updated_chunks": updated_chunks,
+        "missing_sources": missing_sources,
+        "success": True,
+    }
+
+
+def sync_metadata(
+    persist_directory: str,
+    client: OpenAI | None,
+    model: str,
+    doc_list_path: str | None = None,
+    sources: Iterable[str] | None = None,
+):
     """Sync selected metadata fields in the vector store from doc_list.json.
 
-    Updates only title, downloadable, valid_from, and valid_to.
+    Updates only the fields in METADATA_SYNC_FIELDS. The embeddings are left untouched.
 
     Args:
         persist_directory: Path to the vector store directory
         client: OpenAI client instance
         model: The model to use for embeddings
         doc_list_path: Optional explicit path to doc_list.json; defaults to <persist_directory>/doc_list.json
+        sources: Optional subset of sources to sync; defaults to all doc_list entries
 
     Returns:
         dict with updated_chunks and missing_sources
@@ -591,73 +683,15 @@ def sync_metadata(persist_directory: str, client: OpenAI | None, model: str, doc
 
         
         vector_store = Chroma(persist_directory=persist_directory, embedding_function=embeddings) # type: ignore
-        stored_data = vector_store.get()
     except Exception as e:
         print(f"❌ Failed to load vector store: {str(e)}")
         return {"updated_chunks": 0, "missing_sources": [], "success": False}
 
-    metadatas = stored_data.get("metadatas", []) or []
-    ids = stored_data.get("ids", []) or []
-    print(f"Vector store contains {len(metadatas)} metadata entries and {len(ids)} IDs")
-    documents = stored_data.get("documents", []) or []
-    if not metadatas or not ids:
-        print("❌ No stored documents found in vector store")
+    try:
+        return update_chunk_metadata(vector_store, doc_list, sources)
+    except Exception as e:
+        print(f"❌ Failed to update vector store metadata: {str(e)}")
         return {"updated_chunks": 0, "missing_sources": [], "success": False}
-
-    field_names = ("title", "downloadable", "valid_from", "valid_to", "edited_by", "date_edited", "doc_class")
-    source_to_indexes = {}
-    for n, metadata in enumerate(metadatas):
-        if isinstance(metadata, dict) and metadata.get("source"):
-            source_to_indexes.setdefault(metadata["source"], []).append(n)
-
-    updated_chunks = 0
-    missing_sources = []
-
-    for source, document_info in doc_list.items():
-        metadata_idxs = source_to_indexes.get(source)
-        if not metadata_idxs:
-            missing_sources.append(source)
-            continue
-
-        desired_metadata = {field: document_info[field] for field in field_names if field in document_info}
-        if not desired_metadata:
-            continue
-
-        update_ids = []
-        update_documents = []
-        for n in metadata_idxs:
-            updated_metadata = dict(metadatas[n] or {})
-            current_subset = {field: updated_metadata.get(field) for field in desired_metadata}
-
-            if current_subset == desired_metadata:
-                continue
-
-            updated_metadata.update(desired_metadata)
-            update_ids.append(ids[n])
-            update_documents.append(
-                Document(
-                    page_content=documents[n] if n < len(documents) and documents[n] is not None else "",
-                    metadata=updated_metadata,
-                )
-            )
-
-        if not update_ids:
-            continue
-
-        print(f"PERFORM UPDATE for {len(update_ids)} chunks for source: {source}")
-        vector_store.update_documents(ids=update_ids, documents=update_documents)
-        updated_chunks += len(update_ids)
-
-    print(f"✅ Updated metadata for {updated_chunks} vector store chunks")
-    if missing_sources:
-        print(f"⚠️ {len(missing_sources)} doc_list entries were not found in the vector store")
-        print("Missing sources: ", missing_sources)
-
-    return {
-        "updated_chunks": updated_chunks,
-        "missing_sources": missing_sources,
-        "success": True,
-    }
 
 def updateVectorStore(data_folder: str, persist_directory: str, client: OpenAI, model: str):
     """

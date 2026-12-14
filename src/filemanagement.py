@@ -179,6 +179,109 @@ class DatabaseFileExplorer:
             ):
                 st.rerun()
 
+    @staticmethod
+    def _int_to_date(value, sentinel: int) -> datetime.date | None:
+        """doc_list date (YYYYMMDD int, sentinel = not set) -> date for st.date_input."""
+        if value in (None, sentinel):
+            return None
+        try:
+            return datetime.datetime.strptime(str(value), "%Y%m%d").date()
+        except ValueError:
+            return None
+
+    @st.dialog("Metadaten bearbeiten")
+    def edit_metadata_dialog(self, source: str):
+        entry = self.docs_info.get(source)
+        if entry is None:
+            st.error("Für diese Datei gibt es keinen Eintrag in doc_list.json.")
+            return
+        st.caption(f"Datei: `{source}`")
+
+        class_labels = list(DOCUMENT_CLASSES.keys())
+        current_class = next((label for label, value in DOCUMENT_CLASSES.items() if value == entry.get("doc_class")), None)
+
+        with st.form(key=f"{self.key_prefix}edit_metadata_form", border=False):
+            title = st.text_input("Titel", value=entry.get("title", ""))
+            doc_class_label = st.segmented_control(
+                "Dokumentklasse",
+                class_labels,
+                default=current_class,
+                help=f"Wählen Sie die passende Kategorie für die Datei aus. \n{get_doc_class_info_text()}",
+            )
+            downloadable = st.checkbox("Datei ist für den Download verfügbar", value=bool(entry.get("downloadable", False)))
+            c1, c2 = st.columns(2)
+            with c1:
+                valid_from = st.date_input(
+                    "Gültig von (optional)",
+                    value=self._int_to_date(entry.get("valid_from"), 15000101),
+                    min_value=datetime.date(1980, 1, 1),
+                    format="DD.MM.YYYY",
+                )
+            with c2:
+                valid_to = st.date_input(
+                    "Gültig bis (optional)",
+                    value=self._int_to_date(entry.get("valid_to"), 99991231),
+                    min_value=datetime.date(1980, 1, 1),
+                    format="DD.MM.YYYY",
+                )
+            edited_by = st.text_input("Bearbeitet von", value=st.session_state.get("doc_list_editor", "System"))
+            submitted = st.form_submit_button("💾 Speichern", type="primary", width="stretch")
+
+        if not submitted:
+            return
+
+        if not title.strip():
+            st.error("Bitte geben Sie einen Titel ein.")
+            return
+        if not doc_class_label:
+            st.error("Bitte wählen Sie eine Dokumentklasse aus.")
+            return
+        if valid_from and valid_to and valid_from > valid_to:
+            st.error("'Gültig von' darf nicht nach 'Gültig bis' liegen.")
+            return
+
+        new_values = {
+            "title": title.strip(),
+            "doc_class": DOCUMENT_CLASSES[doc_class_label],
+            "downloadable": downloadable,
+            "valid_from": int(valid_from.strftime("%Y%m%d")) if valid_from else 15000101,
+            "valid_to": int(valid_to.strftime("%Y%m%d")) if valid_to else 99991231,
+        }
+        changes = {field: value for field, value in new_values.items() if entry.get(field) != value}
+        if not changes:
+            st.info("Keine Änderungen.")
+            return
+        changes["date_edited"] = int(datetime.date.today().strftime("%Y%m%d"))
+        changes["edited_by"] = edited_by.strip() or "System"
+
+        def apply_changes(doc_list, folders):
+            if source not in doc_list:
+                raise FolderError("Die Datei wurde inzwischen aus doc_list.json entfernt.")
+            # merge only the changed fields, so concurrent edits of other fields are kept
+            return {**doc_list, source: {**doc_list[source], **changes}}, folders
+
+        try:
+            new_doc_list, _ = vf.locked_update(self.persist_directory, apply_changes)
+        except FolderError as e:
+            st.error(str(e))
+            return
+        except Exception as e:
+            st.error(f"Fehler beim Speichern von doc_list.json: {e}")
+            return
+        st.session_state.docs_info = new_doc_list
+
+        with st.spinner("Aktualisiere Vektorstore..."):
+            result = sync_metadata(self.persist_directory, self.client, self.embedding_model, sources=[source])
+        if not result.get("success") or result.get("missing_sources"):
+            st.warning(
+                "Die Metadaten wurden in doc_list.json gespeichert, der Vektorstore konnte aber nicht "
+                "aktualisiert werden. Er wird beim nächsten Speichern oder Hochladen erneut synchronisiert."
+            )
+            return
+
+        st.toast(f"Metadaten von '{new_values['title']}' gespeichert", icon="✅")
+        st.rerun()
+
     def _request_dialog(self, kind: str, *args) -> None:
         """Open a dialog at the end of render(), outside of popovers and expanders."""
         st.session_state[self._get_state_key("pending_dialog")] = (kind, args)
@@ -644,8 +747,13 @@ class DatabaseFileExplorer:
                                 with col2:
                                     
                                     if item["name"] != "document_index":
-                                        if st.button("Bearbeiten", key=f"edit_{idx}", icon="✏️", help="Bearbeiten", disabled=True, width="stretch"):
-                                            st.warning("Bearbeiten ist derzeit deaktiviert.")
+                                        if st.button(
+                                            "Bearbeiten", key=f"edit_{idx}", icon="✏️", width="stretch",
+                                            disabled=not item.get("has_doc_list_entry"),
+                                            help="Metadaten bearbeiten" if item.get("has_doc_list_entry")
+                                            else "Kein Eintrag in doc_list.json, daher nicht bearbeitbar",
+                                        ):
+                                            self._request_dialog("edit_metadata", item["full_path"])
                                         if st.button("Löschen", key=f"del_{idx}", icon="🗑️", help="Löschen", width="stretch"):
                                             st.session_state[self._get_state_key("delete_confirm_file")] = item["full_path"]
                                             st.session_state[self._get_state_key("delete_confirm_name")] = name
@@ -672,6 +780,7 @@ class DatabaseFileExplorer:
                     "move_folder": self.move_folder_dialog,
                     "delete_folder": self.delete_folder_dialog,
                     "move_file": self.move_file_dialog,
+                    "edit_metadata": self.edit_metadata_dialog,
                 }[kind](*args)
 
             # Handle deletion confirmation
@@ -736,30 +845,10 @@ class DatabaseFileExplorer:
             st.caption(f"Gesamt: {len(items)} Element(e)")
             self._render_pagination(len(items))
             
-def save_metadata_changes() -> None:
-    pass
-# add near top of file
 @st.fragment
 def _render_db_explorer_fragment(file_paths, client, persist_directory, embedding_model, skip_prefix, key_prefix):
     with st.container(border=True, key=f"{key_prefix}file_explorer_fragment"):
-        col1, col2 = st.columns([2, 1])
-        with col1:
-            st.markdown(f"📂 Datei-Explorer ({len(file_paths)} Dateien)")
-        with col2:
-            with st.container(horizontal_alignment="right"):
-                if st.session_state.get("metadata_changes") !=  {} or True:
-                    if st.button("💾 Änderungen speichern", key=f"{key_prefix}save_metadata_changes"):
-                        save_metadata_changes()
-                    st.html(
-                        f"""
-                        <div style="
-                            width: 100%; text-align: right; color: #ff0000; font-size: 0.8rem; line-height: 1.2;
-                        ">
-                            {len(st.session_state.get('metadata_changes', {}))}
-                            ungespeicherte Änderungen
-                        </div>
-                        """
-                    )
+        st.markdown(f"📂 Datei-Explorer ({len(file_paths)} Dateien)")
         st.caption("💡 Die Ordner sind virtuell: Anlegen, Umbenennen und Verschieben ändert nur die Einordnung im Explorer, nicht die Dateien selbst oder den Vektorstore.")
         explorer = DatabaseFileExplorer(
             file_paths=file_paths,
@@ -876,9 +965,6 @@ def run_file_management(client, persist_directory="kisski_db_v3", embedding_mode
     # Database file explorer section
     st.subheader("🗂️ Datenbank-Übersicht")
     st.markdown("Hier können Sie sehen, welche Dateien aktuell in der Vektordatenbank gespeichert sind.")
-    
-    if "metadata_changes" not in st.session_state:
-        st.session_state.metadata_changes = {}
     
     col1, col2 = st.columns([2, 1])
     
