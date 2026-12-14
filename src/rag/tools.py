@@ -1,4 +1,3 @@
-import json
 import datetime
 
 
@@ -29,15 +28,23 @@ def _format_validity_date(value):
     return str(value)
 
 
-def get_list_of_available_docs(doc_info=None) -> str:
-    if doc_info is None:
-        with open("doc_info.json", "r", encoding="utf-8") as f:
-            doc_info = json.load(f)
+def get_list_of_available_docs(vector_store) -> str:
+    """List the documents stored in the vector store (one line per source, sorted by title).
 
-    text = "Zur Verügung stehende Dokumente:\n"
+    The metadata is read from the stored chunks, so the list always matches what retrieval can find.
+    """
+    stored = vector_store.get(include=["metadatas"])
 
-    for doc in doc_info:
-        title = doc.get("title", "Kein Titel vorhanden")
+    docs_by_source = {}
+    for metadata in stored.get("metadatas") or []:
+        source = (metadata or {}).get("source")
+        if source and source != "document_index" and source not in docs_by_source:
+            docs_by_source[source] = metadata
+
+    text = "Zur Verfügung stehende Dokumente:\n"
+
+    for doc in sorted(docs_by_source.values(), key=lambda d: str(d.get("title", "")).lower()):
+        title = doc.get("title") or "Kein Titel vorhanden"
         valid_from = _format_validity_date(doc.get("valid_from", "unbekannt"))
         valid_to = _format_validity_date(doc.get("valid_to", "unbekannt"))
         text += f"- {title} (gültig von {valid_from} bis {valid_to})\n"
