@@ -59,20 +59,22 @@ def _file_label(file_entry):
     return f"{title} ({folder})" if folder else title
 
 
-def _build_file_system_prompt(file_entry):
+
+def _build_file_system_prompt(file_entries: list[str]) -> str:
     """Build a system prompt that restricts the assistant to the selected document."""
     return (
         "Du bist ein hilfreicher Assistent, der ausschließlich Fragen zu genau einem "
         "ausgewählten Dokument aus der Wissensdatenbank beantwortet.\n"
-        f"Das aktuell ausgewählte Dokument heißt \"{file_entry['title']}\".\n\n"
+        f"Das aktuell ausgewählten Dokumente heißen: {', '.join([filename for filename in file_entries])}.\n\n"
         "**Rahmenbedingungen:**\n"
-        "- Beantworte Fragen ausschließlich auf Basis der unten bereitgestellten Ausschnitte aus diesem Dokument.\n"
+        "- Beantworte Fragen ausschließlich auf Basis der unten bereitgestellten Ausschnitte aus diesen Dokumenten.\n"
         "- Wenn die Antwort nicht aus den bereitgestellten Ausschnitten hervorgeht, sage das ehrlich "
         "und erfinde keine Informationen.\n"
         "- Gib, wenn möglich, die Seite an, auf der du eine Information gefunden hast.\n"
         "- Beziehe dich nicht auf andere Dokumente aus der Wissensdatenbank, auch wenn du sie kennst.\n"
         "- Kommuniziere klar, präzise und in einem freundlichen, professionellen Ton.\n"
         "- Antworte in der Sprache, in der die Nutzerin/der Nutzer die Frage stellt.\n"
+        "- Beantworte nur Fragen, die im Zusammenhang mit den bereitgestellten Dokumenten stehen. Wenn die Frage nicht relevant ist, erkläre dies höflich.\n"
     )
 
 
@@ -95,8 +97,8 @@ def run_file_chat(vector_store, client):
 
     col1, col2 = st.columns([4, 1])
     with col1:
-        selected_source = st.selectbox(
-            "📁 Dokument auswählen",
+        selected_sources = st.multiselect(
+            "📁 Dokumente auswählen",
             options=list(file_options.keys()),
             format_func=lambda source: _file_label(file_options[source]),
             key="file_chat_selected_source",
@@ -108,27 +110,31 @@ def run_file_chat(vector_store, client):
             st.session_state["file_chat_messages"] = []
             st.rerun()
 
-    selected_file = file_options[selected_source]
+    if not selected_sources or len(selected_sources) < 1:
+        st.warning("⚠️ Bitte wähle mindestens ein Dokument aus.")
+        st.stop()
+
+    selected_files = [file_options[source]["title"] for source in selected_sources]
 
     # Reset the conversation whenever a new document is selected.
-    if st.session_state.get("file_chat_active_source") != selected_source:
-        st.session_state["file_chat_active_source"] = selected_source
-        st.session_state["file_chat_messages"] = []
+    # if st.session_state.get("file_chat_active_source") != selected_sources:
+    #     st.session_state["file_chat_active_source"] = selected_sources
+    #     st.session_state["file_chat_messages"] = []
 
-    if selected_file.get("downloadable") and os.path.isfile(selected_source):
-        try:
-            with open(selected_source, "rb") as file_handle:
-                file_bytes = file_handle.read()
-            mime_type = mimetypes.guess_type(selected_source)[0] or "application/octet-stream"
-            st.download_button(
-                label="⬇️ Dokument herunterladen",
-                data=file_bytes,
-                file_name=os.path.basename(selected_source),
-                mime=mime_type,
-                key="file_chat_download_button",
-            )
-        except Exception as e:
-            st.caption(f"Download nicht verfügbar: {str(e)}")
+    # if selected_file.get("downloadable") and os.path.isfile(selected_sources):
+    #     try:
+    #         with open(selected_sources, "rb") as file_handle:
+    #             file_bytes = file_handle.read()
+    #         mime_type = mimetypes.guess_type(selected_sources)[0] or "application/octet-stream"
+    #         st.download_button(
+    #             label="⬇️ Dokument herunterladen",
+    #             data=file_bytes,
+    #             file_name=os.path.basename(selected_sources),
+    #             mime=mime_type,
+    #             key="file_chat_download_button",
+    #         )
+    #     except Exception as e:
+    #         st.caption(f"Download nicht verfügbar: {str(e)}")
 
     st.divider()
 
@@ -144,7 +150,7 @@ def run_file_chat(vector_store, client):
                 with st.expander("Gedankengang anzeigen"):
                     st.markdown(thinking_text)
 
-    prompt = st.chat_input(f"Frage zu \"{selected_file['title']}\" stellen...")
+    prompt = st.chat_input(f"Stelle eine Frage zu den ausgewählten Dokumenten...")
 
     if prompt:
         st.session_state["file_chat_messages"].append({"role": "user", "content": prompt})
@@ -172,9 +178,9 @@ def run_file_chat(vector_store, client):
                     retrieved_docs = vector_store.similarity_search(
                         prompt,
                         k=8,
-                        filter={"source": selected_source},
+                        filter={"source": {"$in": selected_sources}},
                     )
-                    print(f"Debug: Retrieved {len(retrieved_docs)} chunks from '{selected_source}' for file chat query")
+                    print(f"Debug: Retrieved {len(retrieved_docs)} chunks from '{selected_sources}' for file chat query")
                     status.update(label="✅ Relevante Textstellen gefunden", state="complete")
                 except LLMServiceError:
                     status.update(label="⚠️ Server nicht erreichbar", state="error")
@@ -196,7 +202,7 @@ def run_file_chat(vector_store, client):
             ) if retrieved_docs else "Keine relevanten Textstellen im Dokument gefunden."
 
             system_prompt_with_context = (
-                _build_file_system_prompt(selected_file) +
+                _build_file_system_prompt(selected_files) +
                 "\n\n=== Ausschnitte aus dem Dokument ===\n" +
                 context +
                 "\n=== Ende der Ausschnitte ===\n"
