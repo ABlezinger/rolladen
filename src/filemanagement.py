@@ -1199,7 +1199,7 @@ def run_file_management(client, persist_directory="kisski_db_v3", embedding_mode
                         # handle replace document option
                         if old_file := st.session_state.new_docs[uploaded_file.name].get("replace_document"):
                             existing_docs = {os.path.basename(doc.get("title", source)): source for source, doc in st.session_state.docs_info.items()}
-                            st.session_state.docs_info[existing_docs[old_file]]["valid_to"] = st.session_state.new_docs[uploaded_file.name].get("valid_from") - 1
+                            st.session_state.docs_info[existing_docs[old_file]]["valid_to"] = max(st.session_state.new_docs[uploaded_file.name].get("valid_from") - 1, 15000101)
                             st.session_state.docs_info[existing_docs[old_file]]["date_edited"] = int(datetime.date.today().strftime("%Y%m%d"))
                             st.session_state.docs_info[existing_docs[old_file]]["edited_by"] = st.session_state.doc_list_editor
                             doc_list_updates.setdefault(existing_docs[old_file], {}).update({
